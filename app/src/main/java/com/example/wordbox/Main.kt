@@ -859,27 +859,35 @@ object AnkiHelper {
         }
     }
 
-    fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
+        fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
         return try {
             val models = readRows(ctx, "$BASE/models/")
             val modelId = (models.firstOrNull { it.second.equals("anh", ignoreCase = true) }
                 ?: models.firstOrNull { it.second == "Basic" })?.first
             if (modelId == null) {
-                Res(null, "Không thấy loại thẻ Basic trong AnkiDroid")
-            } else {
+                return Res(null, "Không thấy loại thẻ anh hoặc Basic trong AnkiDroid")
+            }
+
+            // Thử số trường từ 2 đến 6: trường đầu là từ, trường thứ hai là nghĩa, còn lại để trống
+            val meaning = back.replace("\n", "<br>")
+            var noteUri: Uri? = null
+            for (n in 2..6) {
+                val fields = mutableListOf(front, meaning)
+                while (fields.size < n) fields.add("")
                 val values = ContentValues()
                 values.put("mid", modelId)
-                values.put("flds", front + "\u001f" + back.replace("\n", "<br>"))
+                values.put("flds", fields.joinToString("\u001f"))
                 values.put("tags", "wordbox")
-                val noteUri = ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
-                if (noteUri == null) {
-                    Res(null, "AnkiDroid không tạo được thẻ")
-                } else {
-                    val cv = ContentValues()
-                    cv.put("deck_id", deckId)
-                    ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cv, null, null)
-                    Res(true, null)
-                }
+                noteUri = ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
+                if (noteUri != null) break
+            }
+            if (noteUri == null) {
+                Res(null, "AnkiDroid không tạo được thẻ. Loại thẻ có thể có nhiều trường hơn 6 hoặc cấu trúc khác")
+            } else {
+                val cv = ContentValues()
+                cv.put("deck_id", deckId)
+                ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cv, null, null)
+                Res(true, null)
             }
         } catch (e: Exception) {
             Res(null, "${e.javaClass.simpleName}: ${e.message}")
