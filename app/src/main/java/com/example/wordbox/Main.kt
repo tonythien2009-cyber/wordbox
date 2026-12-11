@@ -12,6 +12,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -122,7 +123,12 @@ class ResultActivity : Activity() {
 
         val add = Button(this)
         add.text = "Thêm vào Anki"
-        add.setOnClickListener { startDeckFlow() }
+        add.setOnClickListener {
+            val i = Intent(this, AddActivity::class.java)
+                .putExtra("word", word)
+                .putExtra("body", body)
+            startActivity(i)
+        }
         row.addView(add, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val close = Button(this)
@@ -147,35 +153,52 @@ class ResultActivity : Activity() {
         tts?.speak(word, TextToSpeech.QUEUE_FLUSH, null, "w")
     }
 
-    private fun startDeckFlow() {
-        if (checkSelfPermission(AnkiHelper.PERM) != PackageManager.PERMISSION_GRANTED) {
+    override fun onDestroy() {
+        tts?.shutdown()
+        super.onDestroy()
+    }
+}
+
+// ==================== Thêm vào Anki (màn hình trong suốt) ====================
+
+class AddActivity : Activity() {
+    private var word = ""
+    private var body = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        word = intent.getStringExtra("word").orEmpty()
+        body = intent.getStringExtra("body").orEmpty()
+        if (checkSelfPermission(AnkiHelper.PERM) == PackageManager.PERMISSION_GRANTED) {
+            start()
+        } else {
             requestPermissions(arrayOf(AnkiHelper.PERM), 2)
-            return
         }
-        loadDecks()
     }
 
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != 2) return
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            loadDecks()
+            start()
         } else {
-            toast("Chưa cấp quyền AnkiDroid nên không thêm được thẻ.")
+            fail("Chưa cấp quyền AnkiDroid nên không thêm được thẻ.")
         }
     }
 
-    private fun loadDecks() {
+    private fun start() {
         Thread {
+            val dup = Dup.isDuplicate(this, word)
             val r = AnkiHelper.listDecks(this)
+            val decks = r.value
             runOnUiThread {
-                val decks = r.value
-                if (decks == null) {
-                    toast("Không đọc được bộ thẻ: ${r.error}")
+                if (dup) {
+                    fail("\"$word\" đã có trong Anki, không thêm lại.")
+                } else if (decks == null) {
+                    fail("Không đọc được bộ thẻ: ${r.error}")
                 } else if (decks.isEmpty()) {
-                    toast("AnkiDroid chưa có bộ thẻ nào.")
+                    fail("AnkiDroid chưa có bộ thẻ nào.")
                 } else {
                     showPicker(decks)
                 }
@@ -192,31 +215,73 @@ class ResultActivity : Activity() {
             .setItems(sorted.map { it.name }.toTypedArray()) { _, which ->
                 val deck = sorted[which]
                 prefs.edit().putLong("last_deck", deck.id).apply()
-                addToDeck(deck)
+                addTo(deck)
             }
+            .setOnCancelListener { finish() }
             .show()
     }
 
-    private fun addToDeck(deck: AnkiHelper.Deck) {
+    private fun addTo(deck: AnkiHelper.Deck) {
         Thread {
             val r = AnkiHelper.addNote(this, deck.id, word, body)
+            if (r.error == null) Dup.remember(this, word)
             runOnUiThread {
-                if (r.error == null) {
-                    toast("Đã thêm \"$word\" vào ${deck.name}")
+                val msg = if (r.error == null) {
+                    "Đã thêm \"$word\" vào ${deck.name}"
                 } else {
-                    toast("Lỗi thêm thẻ: ${r.error}")
+                    "Lỗi thêm thẻ: ${r.error}"
                 }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                finish()
             }
         }.start()
     }
 
-    private fun toast(msg: String) {
+    private fun fail(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        finish()
+    }
+}
+
+// ==================== Chống thêm trùng ====================
+
+object Dup {
+    private const val PREFS = "added_words"
+    private const val KEY = "words"
+
+    fun norm(s: String): String = s.replace(Regex("<[^>]*>"), "").trim().lowercase()
+
+    // Kiểm tra trong AnkiDroid (mọi bộ thẻ). Nếu không đọc được thì dùng danh sách app lưu.
+    fun isDuplicate(ctx: Context, word: String): Boolean {
+        val w = norm(word)
+        val saved = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY, emptySet()).orEmpty()
+        val viaAnki: Boolean? = try {
+            val cursor = ctx.contentResolver.query(
+                Uri.parse(AnkiHelper.BASE + "/notes"), arrayOf("flds"), null, null, null
+            )
+            if (cursor == null) null else cursor.use { c -> scan(c, w) }
+        } catch (e: Exception) {
+            null
+        }
+        return viaAnki ?: saved.contains(w)
     }
 
-    override fun onDestroy() {
-        tts?.shutdown()
-        super.onDestroy()
+    private fun scan(c: Cursor, w: String): Boolean {
+        val idx = c.getColumnIndex("flds")
+        if (idx < 0) return false
+        while (c.moveToNext()) {
+            val front = (c.getString(idx) ?: "").split("\u001f")[0]
+            if (norm(front) == w) return true
+        }
+        return false
+    }
+
+    fun remember(ctx: Context, word: String) {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val set = HashSet<String>(p.getStringSet(KEY, emptySet()).orEmpty())
+        set.add(norm(word))
+        p.edit().putStringSet(KEY, set).apply()
     }
 }
 
@@ -230,6 +295,9 @@ class WordReceiver : BroadcastReceiver() {
         const val ACTION_SPEAK = "com.example.wordbox.SPEAK"
         const val KEY_TEXT = "word"
         const val NOTIF_ID = 1
+        private const val REQ_SPEAK = 5
+        private const val REQ_DETAIL = 4
+        private const val REQ_ADD = 6
         private val mainHandler = Handler(Looper.getMainLooper())
 
         fun ensureChannel(ctx: Context): NotificationManager {
@@ -243,7 +311,7 @@ class WordReceiver : BroadcastReceiver() {
         fun showPrompt(ctx: Context) {
             ensureChannel(ctx).notify(
                 NOTIF_ID,
-                build(ctx, "Tra từ tiếng Anh", "Bấm 'Tra từ khác' rồi gõ từ bạn chưa biết", null, null)
+                build(ctx, "Tra từ tiếng Anh", "Bấm 'Tra từ khác' rồi gõ từ bạn chưa biết", null, null, null)
             )
         }
 
@@ -260,8 +328,14 @@ class WordReceiver : BroadcastReceiver() {
             ).addRemoteInput(remote).build()
         }
 
+        // Tối đa 3 nút: Tra từ khác, Nghe, Thêm vào Anki. Chạm thân thông báo mở màn hình đầy đủ.
         fun build(
-            ctx: Context, title: String, summary: String, detail: Intent?, speak: String?
+            ctx: Context,
+            title: String,
+            summary: String,
+            detail: Intent?,
+            speak: String?,
+            add: Intent?
         ): Notification {
             val b = Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_search)
@@ -270,9 +344,10 @@ class WordReceiver : BroadcastReceiver() {
                 .setStyle(Notification.BigTextStyle().bigText(summary))
                 .setOnlyAlertOnce(true)
                 .addAction(replyAction(ctx))
+
             if (speak != null) {
                 val spi = PendingIntent.getBroadcast(
-                    ctx, 5,
+                    ctx, REQ_SPEAK,
                     Intent(ctx, WordReceiver::class.java)
                         .setAction(ACTION_SPEAK)
                         .putExtra("word", speak),
@@ -285,18 +360,26 @@ class WordReceiver : BroadcastReceiver() {
                     ).build()
                 )
             }
-            if (detail != null) {
-                val pi = PendingIntent.getActivity(
-                    ctx, title.hashCode(), detail,
+
+            if (add != null) {
+                val api = PendingIntent.getActivity(
+                    ctx, REQ_ADD, add,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                b.setContentIntent(pi)
                 b.addAction(
                     Notification.Action.Builder(
-                        Icon.createWithResource(ctx, android.R.drawable.ic_menu_view),
-                        "Xem đầy đủ", pi
+                        Icon.createWithResource(ctx, android.R.drawable.ic_input_add),
+                        "Thêm vào Anki", api
                     ).build()
                 )
+            }
+
+            if (detail != null) {
+                val dpi = PendingIntent.getActivity(
+                    ctx, REQ_DETAIL, detail,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                b.setContentIntent(dpi)
             }
             return b.build()
         }
@@ -324,22 +407,27 @@ class WordReceiver : BroadcastReceiver() {
                 if (entry == null) {
                     ensureChannel(ctx).notify(
                         NOTIF_ID,
-                        build(ctx, word, "Không tra được. ${res.error}", null, null)
+                        build(ctx, word, "Không tra được. ${res.error}", null, null, null)
                     )
                 } else {
+                    val full = entry.fullText()
                     val detail = Intent(ctx, ResultActivity::class.java)
                         .putExtra("word", entry.matched)
-                        .putExtra("body", entry.fullText())
+                        .putExtra("body", full)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val add = Intent(ctx, AddActivity::class.java)
+                        .putExtra("word", entry.matched)
+                        .putExtra("body", full)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     ensureChannel(ctx).notify(
                         NOTIF_ID,
-                        build(ctx, entry.matched, entry.summary(), detail, entry.matched)
+                        build(ctx, entry.matched, entry.summary(), detail, entry.matched, add)
                     )
                 }
             } catch (e: Exception) {
                 ensureChannel(ctx).notify(
                     NOTIF_ID,
-                    build(ctx, word, "Lỗi: $e", null, null)
+                    build(ctx, word, "Lỗi: $e", null, null, null)
                 )
             } finally {
                 pending.finish()
@@ -560,7 +648,7 @@ object Dictionary {
 
 object AnkiHelper {
     const val PERM = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
-    private const val BASE = "content://com.ichi2.anki.flashcards"
+    const val BASE = "content://com.ichi2.anki.flashcards"
 
     class Deck(val id: Long, val name: String)
     class Res<T>(val value: T?, val error: String?)
@@ -599,42 +687,45 @@ object AnkiHelper {
         }
     }
 
-    // Đọc (id, tên). Nếu có cột tên thì đọc theo cột, nếu không thì thử đọc JSON {"id": "tên"}.
     private fun readRows(ctx: Context, url: String): List<Pair<Long, String>> {
         val cursor = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)
             ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
-        cursor.use { c ->
-            val cols = c.columnNames.map { it.lowercase() }
-            val idIdx = listOf("deck_id", "model_id", "_id", "id").map { cols.indexOf(it) }
-                .firstOrNull { it >= 0 } ?: -1
-            val nameIdx = listOf("deck_name", "model_name", "name").map { cols.indexOf(it) }
-                .firstOrNull { it >= 0 } ?: -1
+        return cursor.use { c -> parseCursor(c) }
+    }
 
-            val out = mutableListOf<Pair<Long, String>>()
-            if (idIdx >= 0 && nameIdx >= 0) {
-                while (c.moveToNext()) {
-                    out.add(Pair(c.getLong(idIdx), c.getString(nameIdx) ?: ""))
+    private fun parseCursor(c: Cursor): List<Pair<Long, String>> {
+        val cols = c.columnNames.map { it.lowercase() }
+        val idIdx = listOf("deck_id", "model_id", "_id", "id").map { cols.indexOf(it) }
+            .firstOrNull { it >= 0 } ?: -1
+        val nameIdx = listOf("deck_name", "model_name", "name").map { cols.indexOf(it) }
+            .firstOrNull { it >= 0 } ?: -1
+
+        val out = mutableListOf<Pair<Long, String>>()
+        if (idIdx >= 0 && nameIdx >= 0) {
+            while (c.moveToNext()) {
+                out.add(Pair(c.getLong(idIdx), c.getString(nameIdx) ?: ""))
+            }
+            return out
+        }
+
+        if (c.moveToFirst()) {
+            val t = (c.getString(0) ?: "").trim()
+            if (t.startsWith("{")) {
+                val obj = JSONObject(t)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val id = k.toLongOrNull() ?: continue
+                    val v = obj.opt(k)
+                    val name = if (v is JSONObject) v.optString("name", k) else (v?.toString() ?: k)
+                    out.add(Pair(id, name))
                 }
                 return out
             }
-
-            if (c.moveToFirst()) {
-                val t = (c.getString(0) ?: "").trim()
-                if (t.startsWith("{")) {
-                    val obj = JSONObject(t)
-                    val keys = obj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        val id = k.toLongOrNull() ?: continue
-                        val v = obj.opt(k)
-                        val name = if (v is JSONObject) v.optString("name", k) else (v?.toString() ?: k)
-                        out.add(Pair(id, name))
-                    }
-                    return out
-                }
-            }
-            throw IllegalStateException("cột: " + c.columnNames.joinToString() + " | dữ liệu đầu: " +
-                (if (c.count > 0) "có" else "rỗng"))
         }
+        throw IllegalStateException(
+            "cột: " + c.columnNames.joinToString() + " | dữ liệu đầu: " +
+                (if (c.count > 0) "có" else "rỗng")
+        )
     }
 }
