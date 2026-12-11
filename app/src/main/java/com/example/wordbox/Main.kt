@@ -225,6 +225,7 @@ class WordReceiver : BroadcastReceiver() {
     companion object {
         const val CHANNEL = "lookup"
         const val ACTION_LOOKUP = "com.example.wordbox.LOOKUP"
+        const val ACTION_SPEAK = "com.example.wordbox.SPEAK"
         const val KEY_TEXT = "word"
         const val NOTIF_ID = 1
 
@@ -256,7 +257,9 @@ class WordReceiver : BroadcastReceiver() {
             ).addRemoteInput(remote).build()
         }
 
-        fun build(ctx: Context, title: String, summary: String, detail: Intent?): Notification {
+                fun build(
+            ctx: Context, title: String, summary: String, detail: Intent?, speak: String? = null
+        ): Notification {
             val b = Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_search)
                 .setContentTitle(title)
@@ -264,6 +267,21 @@ class WordReceiver : BroadcastReceiver() {
                 .setStyle(Notification.BigTextStyle().bigText(summary))
                 .setOnlyAlertOnce(true)
                 .addAction(replyAction(ctx))
+            if (speak != null) {
+                val spi = PendingIntent.getBroadcast(
+                    ctx, 5,
+                    Intent(ctx, WordReceiver::class.java)
+                        .setAction(ACTION_SPEAK)
+                        .putExtra("word", speak),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                b.addAction(
+                    Notification.Action.Builder(
+                        Icon.createWithResource(ctx, android.R.drawable.ic_media_play),
+                        "Nghe", spi
+                    ).build()
+                )
+            }
             if (detail != null) {
                 val pi = PendingIntent.getActivity(
                     ctx, title.hashCode(), detail,
@@ -279,11 +297,13 @@ class WordReceiver : BroadcastReceiver() {
             }
             return b.build()
         }
-    }
 
-    override fun onReceive(ctx: Context, intent: Intent) {
-        if (intent.action == ACTION_LOOKUP) handleLookup(ctx, intent)
-    }
+        override fun onReceive(ctx: Context, intent: Intent) {
+        when (intent.action) {
+            ACTION_LOOKUP -> handleLookup(ctx, intent)
+            ACTION_SPEAK -> Speaker.say(ctx, intent.getStringExtra("word").orEmpty())
+        }
+        }
 
     private fun handleLookup(ctx: Context, intent: Intent) {
         val word = RemoteInput.getResultsFromIntent(intent)
@@ -309,7 +329,7 @@ class WordReceiver : BroadcastReceiver() {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     ensureChannel(ctx).notify(
                         NOTIF_ID,
-                        build(ctx, entry.matched, entry.summary(), detail)
+                        build(ctx, entry.matched, entry.summary(), detail, entry.matched)
                     )
                 }
             } catch (e: Exception) {
@@ -512,23 +532,42 @@ object AnkiHelper {
     class Res<T>(val value: T?, val error: String?)
 
     // Thử lần lượt hai đường dẫn, báo lỗi của cả hai nếu đều thất bại
-    fun listDecks(ctx: Context): Res<List<Deck>> {
-        val errors = mutableListOf<String>()
-        for (path in listOf("decks/", "decks/all")) {
-            try {
-                val pairs = readMap(ctx, "$BASE/$path")
-                val decks = pairs.map { Deck(it.first, it.second) }.sortedBy { it.name }
-                return Res(decks, null)
-            } catch (e: Exception) {
-                errors.add("$path: ${e.javaClass.simpleName} ${e.message}")
+        fun listDecks(ctx: Context): Res<List<Deck>> {
+        return try {
+            val list = readRows(ctx, "$BASE/decks/", listOf("deck_id", "_id"), listOf("deck_name", "name"))
+                .map { Deck(it.first, it.second) }
+                .sortedBy { it.name }
+            Res(list, null)
+        } catch (e: Exception) {
+            Res(null, "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    // Đọc theo tên cột, không giả định định dạng JSON
+    private fun readRows(
+        ctx: Context, url: String, idCols: List<String>, nameCols: List<String>
+    ): List<Pair<Long, String>> {
+        val out = mutableListOf<Pair<Long, String>>()
+        val cursor = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)
+            ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
+        cursor.use { c ->
+            val cols = c.columnNames.toList()
+            val idIdx = idCols.map { cols.indexOf(it) }.firstOrNull { it >= 0 } ?: -1
+            val nameIdx = nameCols.map { cols.indexOf(it) }.firstOrNull { it >= 0 } ?: -1
+            if (idIdx < 0 || nameIdx < 0) {
+                throw IllegalStateException("không thấy cột id/tên, cột có: " + cols.joinToString())
+            }
+            while (c.moveToNext()) {
+                out.add(Pair(c.getLong(idIdx), c.getString(nameIdx) ?: ""))
             }
         }
-        return Res(null, errors.joinToString(" | "))
+        return out
     }
 
     fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
         try {
-            val models = readMap(ctx, "$BASE/models/")
+                
+            val models = readRows(ctx, "$BASE/models/", listOf("_id", "mid"), listOf("name"))
             val modelId = models.firstOrNull { it.second == "Basic" }?.first
                 ?: return Res(null, "Không thấy loại thẻ Basic trong AnkiDroid")
 
@@ -570,5 +609,31 @@ object AnkiHelper {
             out.add(Pair(id, name))
         }
         return out
+    }
+}
+    object Speaker {
+    private var tts: TextToSpeech? = null
+    private var ready = false
+    private var pending: String? = null
+
+    fun say(ctx: Context, text: String) {
+        if (text.isEmpty()) return
+        if (tts == null) {
+            tts = TextToSpeech(ctx.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.US
+                    ready = true
+                    pending?.let { tts?.speak(it, TextToSpeech.QUEUE_FLUSH, null, "w") }
+                    pending = null
+                } else {
+                    Toast.makeText(ctx, "Máy chưa có bộ đọc tiếng Anh", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        if (ready) {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "w")
+        } else {
+            pending = text
+        }
     }
 }
