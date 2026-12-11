@@ -45,7 +45,7 @@ class MainActivity : Activity() {
         root.setPadding(48, 48, 48, 48)
 
         val info = TextView(this)
-        info.text = "WordBox: bấm 'Hiện ô tra từ', gõ từ, rồi chạm vào thông báo để xem đầy đủ."
+        info.text = "WordBox: bấm 'Hiện ô tra từ', gõ từ (Anh hoặc Việt), rồi chạm vào thông báo để xem đầy đủ."
         info.textSize = 17f
         root.addView(info)
 
@@ -251,14 +251,13 @@ object Dup {
 
     fun norm(s: String): String = s.replace(Regex("<[^>]*>"), "").trim().lowercase()
 
-    // Kiểm tra trong AnkiDroid (mọi bộ thẻ). Nếu không đọc được thì dùng danh sách app lưu.
     fun isDuplicate(ctx: Context, word: String): Boolean {
         val w = norm(word)
         val saved = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getStringSet(KEY, emptySet()).orEmpty()
         val viaAnki: Boolean? = try {
             val cursor = ctx.contentResolver.query(
-                Uri.parse(AnkiHelper.BASE + "/notes"), arrayOf("flds"), null, null, null
+                Uri.parse(AnkiHelper.BASE + "/notes"), null, null, null, null
             )
             if (cursor == null) null else cursor.use { c -> scan(c, w) }
         } catch (e: Exception) {
@@ -298,7 +297,6 @@ class WordReceiver : BroadcastReceiver() {
         private const val REQ_SPEAK = 5
         private const val REQ_DETAIL = 4
         private const val REQ_ADD = 6
-        private val mainHandler = Handler(Looper.getMainLooper())
 
         fun ensureChannel(ctx: Context): NotificationManager {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -311,7 +309,7 @@ class WordReceiver : BroadcastReceiver() {
         fun showPrompt(ctx: Context) {
             ensureChannel(ctx).notify(
                 NOTIF_ID,
-                build(ctx, "Tra từ tiếng Anh", "Bấm 'Tra từ khác' rồi gõ từ bạn chưa biết", null, null, null)
+                build(ctx, "Tra từ", "Bấm 'Tra từ khác' rồi gõ từ tiếng Anh hoặc tiếng Việt", null, null, null)
             )
         }
 
@@ -402,7 +400,7 @@ class WordReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                val res = Dictionary.lookup(word)
+                val res = Smart.lookup(ctx, word)
                 val entry = res.entry
                 if (entry == null) {
                     ensureChannel(ctx).notify(
@@ -532,6 +530,12 @@ object Dictionary {
         return LookupResult(null, msg)
     }
 
+    // Dịch tiếng Việt sang tiếng Anh bằng MyMemory. Trả về null nếu không được.
+    fun reverse(vi: String): String? {
+        val out = mt(vi, "vi%7Cen").lowercase().trim().trimEnd('.', '!', '?')
+        return out.takeIf { it.isNotEmpty() && it.length < 60 }
+    }
+
     private fun parse(query: String, matched: String, raw: String): Entry? {
         val arr = JSONArray(raw)
         if (arr.length() == 0) return null
@@ -576,11 +580,14 @@ object Dictionary {
         return Entry(query, matched, phonetic, senses, syn.take(6))
     }
 
-    private fun translate(text: String): String {
+    private fun translate(text: String): String = mt(text, "en%7Cvi")
+
+    // Gọi MyMemory. langpair ví dụ "en%7Cvi" hoặc "vi%7Cen". Lỗi thì trả chuỗi rỗng.
+    fun mt(text: String, langpair: String): String {
         return try {
             val raw = get(
                 "https://api.mymemory.translated.net/get?q=" +
-                    enc(text.take(450)) + "&langpair=en%7Cvi"
+                    enc(text.take(450)) + "&langpair=" + langpair
             ) ?: ""
             val out = JSONObject(raw).optJSONObject("responseData")
                 ?.optString("translatedText", "")?.trim().orEmpty()
@@ -641,6 +648,123 @@ object Dictionary {
         } finally {
             conn.disconnect()
         }
+    }
+}
+
+// ==================== Tra thông minh: Anh, Việt (deck Anh trước), dịch ngược ====================
+
+object Smart {
+    private val VI_CHARS = Regex(
+        "[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun hasVi(s: String): Boolean = VI_CHARS.containsMatchIn(s)
+
+    fun lookup(ctx: Context, input: String): LookupResult {
+        val q = input.trim().lowercase().replace(Regex("\\s+"), " ")
+        if (q.isEmpty()) return LookupResult(null, "Từ trống.")
+        val vi = hasVi(q)
+
+        var dictError = ""
+        if (!vi) {
+            val en = Dictionary.lookup(q)
+            if (en.entry != null) return en
+            dictError = en.error
+        }
+
+        // Tìm trong deck Anh theo nghĩa tiếng Việt
+        val fromDeck = findEnglish(ctx, q)
+        if (fromDeck != null) {
+            val e = Dictionary.lookup(fromDeck).entry
+            if (e != null) return LookupResult(withQuery(e, q), "")
+            val fallback = Entry(
+                q, fromDeck, "", listOf(Sense("", "Từ đã có trong deck Anh")), emptyList()
+            )
+            return LookupResult(fallback, "")
+        }
+
+        // Dịch ngược bằng máy
+        if (vi) {
+            val en = Dictionary.reverse(q)
+            if (en != null) {
+                val e = Dictionary.lookup(en).entry
+                if (e != null) return LookupResult(withQuery(e, q), "")
+                return LookupResult(
+                    Entry(q, en, "", listOf(Sense("", "Dịch máy: $en")), emptyList()), ""
+                )
+            }
+            return LookupResult(null, "Không tìm được nghĩa tiếng Anh cho \"$q\".")
+        }
+        return LookupResult(null, dictError.ifEmpty { "Không có mục này trong từ điển." })
+    }
+
+    private fun withQuery(e: Entry, q: String): Entry =
+        Entry(q, e.matched, e.phonetic, e.senses, e.synonyms)
+
+    private fun norm(s: String): String = s.replace(Regex("\\s+"), " ").trim().lowercase()
+
+    // Trả về từ tiếng Anh (mặt trước) của thẻ trong deck "Anh" có cụm nghĩa tiếng Việt khớp.
+    fun findEnglish(ctx: Context, viQuery: String): String? {
+        return try {
+            val q = norm(viQuery)
+            val anhId = AnkiHelper.listDecks(ctx).value
+                ?.firstOrNull { it.name == "Anh" }?.id ?: return null
+
+            val hits = mutableListOf<Pair<Long, String>>()
+            ctx.contentResolver.query(Uri.parse(AnkiHelper.BASE + "/notes"), null, null, null, null)
+                ?.use { c ->
+                    val idI = c.getColumnIndex("_id")
+                    val fI = c.getColumnIndex("flds")
+                    if (idI >= 0 && fI >= 0) {
+                        while (c.moveToNext()) {
+                            val parts = (c.getString(fI) ?: "").split("\u001f")
+                            val front = parts.getOrElse(0) { "" }.trim()
+                            val back = parts.getOrElse(1) { "" }
+                            if (front.isNotEmpty() && matches(back, q)) {
+                                hits.add(Pair(c.getLong(idI), front))
+                            }
+                        }
+                    }
+                }
+
+            var found: String? = null
+            for ((noteId, front) in hits) {
+                if (inDeck(ctx, noteId, anhId)) {
+                    found = front
+                    break
+                }
+            }
+            found
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Tách mặt sau theo dòng, bỏ tiền tố "VI:", rồi tách theo dấu phẩy, chấm phẩy, "/".
+    private fun matches(back: String, q: String): Boolean {
+        val text = back.replace(Regex("<[^>]*>"), "\n")
+        for (line in text.lines()) {
+            val l = line.trim().replace(Regex("^(?i)vi:\\s*"), "")
+            for (seg in l.split(Regex("[,;/]"))) {
+                if (norm(seg) == q) return true
+            }
+        }
+        return false
+    }
+
+    private fun inDeck(ctx: Context, noteId: Long, deckId: Long): Boolean {
+        ctx.contentResolver.query(
+            Uri.parse(AnkiHelper.BASE + "/notes/$noteId/cards"), null, null, null, null
+        )?.use { c ->
+            val i = c.getColumnIndex("deck_id")
+            if (i >= 0) {
+                while (c.moveToNext()) {
+                    if (c.getLong(i) == deckId) return true
+                }
+            }
+        }
+        return false
     }
 }
 
