@@ -861,7 +861,9 @@ object AnkiHelper {
 
     fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
         return try {
-            val modelId = readRows(ctx, "$BASE/models/").firstOrNull { it.second == "Basic" }?.first
+            val models = readRows(ctx, "$BASE/models/")
+            val modelId = (models.firstOrNull { it.second.equals("anh", ignoreCase = true) }
+                ?: models.firstOrNull { it.second == "Basic" })?.first
             if (modelId == null) {
                 Res(null, "Không thấy loại thẻ Basic trong AnkiDroid")
             } else {
