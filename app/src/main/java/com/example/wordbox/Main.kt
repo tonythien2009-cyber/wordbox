@@ -16,6 +16,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.view.ViewGroup
 import android.widget.Button
@@ -67,10 +69,10 @@ class MainActivity : Activity() {
         Thread {
             val r = AnkiHelper.listDecks(this)
             runOnUiThread {
-                val msg = if (r.error != null) {
+                val list = r.value
+                val msg = if (list == null) {
                     "Lỗi: ${r.error}"
                 } else {
-                    val list = r.value ?: emptyList()
                     "Thấy ${list.size} bộ thẻ: " + list.joinToString { it.name }
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
@@ -133,7 +135,7 @@ class ResultActivity : Activity() {
 
         tts = TextToSpeech(applicationContext) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
-            if (ttsReady) tts?.setLanguage(Locale.US)
+            if (ttsReady) tts?.language = Locale.US
         }
     }
 
@@ -169,8 +171,8 @@ class ResultActivity : Activity() {
         Thread {
             val r = AnkiHelper.listDecks(this)
             runOnUiThread {
-                val decks = r.value ?: emptyList()
-                if (r.error != null) {
+                val decks = r.value
+                if (decks == null) {
                     toast("Không đọc được bộ thẻ: ${r.error}")
                 } else if (decks.isEmpty()) {
                     toast("AnkiDroid chưa có bộ thẻ nào.")
@@ -228,6 +230,7 @@ class WordReceiver : BroadcastReceiver() {
         const val ACTION_SPEAK = "com.example.wordbox.SPEAK"
         const val KEY_TEXT = "word"
         const val NOTIF_ID = 1
+        private val mainHandler = Handler(Looper.getMainLooper())
 
         fun ensureChannel(ctx: Context): NotificationManager {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -240,7 +243,7 @@ class WordReceiver : BroadcastReceiver() {
         fun showPrompt(ctx: Context) {
             ensureChannel(ctx).notify(
                 NOTIF_ID,
-                build(ctx, "Tra từ tiếng Anh", "Bấm 'Tra từ khác' rồi gõ từ bạn chưa biết", null)
+                build(ctx, "Tra từ tiếng Anh", "Bấm 'Tra từ khác' rồi gõ từ bạn chưa biết", null, null)
             )
         }
 
@@ -257,8 +260,8 @@ class WordReceiver : BroadcastReceiver() {
             ).addRemoteInput(remote).build()
         }
 
-                fun build(
-            ctx: Context, title: String, summary: String, detail: Intent?, speak: String? = null
+        fun build(
+            ctx: Context, title: String, summary: String, detail: Intent?, speak: String?
         ): Notification {
             val b = Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_search)
@@ -297,13 +300,14 @@ class WordReceiver : BroadcastReceiver() {
             }
             return b.build()
         }
+    }
 
-        override fun onReceive(ctx: Context, intent: Intent) {
+    override fun onReceive(ctx: Context, intent: Intent) {
         when (intent.action) {
             ACTION_LOOKUP -> handleLookup(ctx, intent)
             ACTION_SPEAK -> Speaker.say(ctx, intent.getStringExtra("word").orEmpty())
         }
-        }
+    }
 
     private fun handleLookup(ctx: Context, intent: Intent) {
         val word = RemoteInput.getResultsFromIntent(intent)
@@ -320,7 +324,7 @@ class WordReceiver : BroadcastReceiver() {
                 if (entry == null) {
                     ensureChannel(ctx).notify(
                         NOTIF_ID,
-                        build(ctx, word, "Không tra được. ${res.error}", null)
+                        build(ctx, word, "Không tra được. ${res.error}", null, null)
                     )
                 } else {
                     val detail = Intent(ctx, ResultActivity::class.java)
@@ -335,12 +339,44 @@ class WordReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 ensureChannel(ctx).notify(
                     NOTIF_ID,
-                    build(ctx, word, "Lỗi: $e", null)
+                    build(ctx, word, "Lỗi: $e", null, null)
                 )
             } finally {
                 pending.finish()
             }
         }.start()
+    }
+}
+
+// ==================== Đọc to bằng giọng máy ====================
+
+object Speaker {
+    private var tts: TextToSpeech? = null
+    private var ready = false
+    private var pending: String? = null
+
+    fun say(ctx: Context, text: String) {
+        if (text.isEmpty()) return
+        if (tts == null) {
+            tts = TextToSpeech(ctx.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.US
+                    ready = true
+                    val p = pending
+                    pending = null
+                    if (p != null) tts?.speak(p, TextToSpeech.QUEUE_FLUSH, null, "w")
+                } else {
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(ctx, "Máy chưa có bộ đọc tiếng Anh", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        if (ready) {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "w")
+        } else {
+            pending = text
+        }
     }
 }
 
@@ -366,9 +402,7 @@ class Entry(
             sb.append("\n${i + 1}. $pos${s.en}\n")
             if (s.vi.isNotEmpty()) sb.append("   VI: ${s.vi}\n")
         }
-        if (synonyms.isNotEmpty()) {
-            sb.append("\nĐồng nghĩa: ${synonyms.joinToString(", ")}\n")
-        }
+        if (synonyms.isNotEmpty()) sb.append("\nĐồng nghĩa: ${synonyms.joinToString(", ")}\n")
         return sb.toString().trim()
     }
 
@@ -531,109 +565,76 @@ object AnkiHelper {
     class Deck(val id: Long, val name: String)
     class Res<T>(val value: T?, val error: String?)
 
-    // Thử lần lượt hai đường dẫn, báo lỗi của cả hai nếu đều thất bại
-        fun listDecks(ctx: Context): Res<List<Deck>> {
+    fun listDecks(ctx: Context): Res<List<Deck>> {
         return try {
-            val list = readRows(ctx, "$BASE/decks/", listOf("deck_id", "_id"), listOf("deck_name", "name"))
-                .map { Deck(it.first, it.second) }
-                .sortedBy { it.name }
-            Res(list, null)
+            val rows = readRows(ctx, "$BASE/decks/")
+            Res(rows.map { Deck(it.first, it.second) }.sortedBy { it.name }, null)
         } catch (e: Exception) {
             Res(null, "${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
-    // Đọc theo tên cột, không giả định định dạng JSON
-    private fun readRows(
-        ctx: Context, url: String, idCols: List<String>, nameCols: List<String>
-    ): List<Pair<Long, String>> {
-        val out = mutableListOf<Pair<Long, String>>()
+    fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
+        return try {
+            val modelId = readRows(ctx, "$BASE/models/").firstOrNull { it.second == "Basic" }?.first
+            if (modelId == null) {
+                Res(null, "Không thấy loại thẻ Basic trong AnkiDroid")
+            } else {
+                val values = ContentValues()
+                values.put("mid", modelId)
+                values.put("flds", front + "\u001f" + back.replace("\n", "<br>"))
+                values.put("tags", "wordbox")
+                val noteUri = ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
+                if (noteUri == null) {
+                    Res(null, "AnkiDroid không tạo được thẻ")
+                } else {
+                    val cv = ContentValues()
+                    cv.put("deck_id", deckId)
+                    ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cv, null, null)
+                    Res(true, null)
+                }
+            }
+        } catch (e: Exception) {
+            Res(null, "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    // Đọc (id, tên). Nếu có cột tên thì đọc theo cột, nếu không thì thử đọc JSON {"id": "tên"}.
+    private fun readRows(ctx: Context, url: String): List<Pair<Long, String>> {
         val cursor = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)
             ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
         cursor.use { c ->
-            val cols = c.columnNames.toList()
-            val idIdx = idCols.map { cols.indexOf(it) }.firstOrNull { it >= 0 } ?: -1
-            val nameIdx = nameCols.map { cols.indexOf(it) }.firstOrNull { it >= 0 } ?: -1
-            if (idIdx < 0 || nameIdx < 0) {
-                throw IllegalStateException("không thấy cột id/tên, cột có: " + cols.joinToString())
+            val cols = c.columnNames.map { it.lowercase() }
+            val idIdx = listOf("deck_id", "model_id", "_id", "id").map { cols.indexOf(it) }
+                .firstOrNull { it >= 0 } ?: -1
+            val nameIdx = listOf("deck_name", "model_name", "name").map { cols.indexOf(it) }
+                .firstOrNull { it >= 0 } ?: -1
+
+            val out = mutableListOf<Pair<Long, String>>()
+            if (idIdx >= 0 && nameIdx >= 0) {
+                while (c.moveToNext()) {
+                    out.add(Pair(c.getLong(idIdx), c.getString(nameIdx) ?: ""))
+                }
+                return out
             }
-            while (c.moveToNext()) {
-                out.add(Pair(c.getLong(idIdx), c.getString(nameIdx) ?: ""))
-            }
-        }
-        return out
-    }
 
-    fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
-        try {
-                
-            val models = readRows(ctx, "$BASE/models/", listOf("_id", "mid"), listOf("name"))
-            val modelId = models.firstOrNull { it.second == "Basic" }?.first
-                ?: return Res(null, "Không thấy loại thẻ Basic trong AnkiDroid")
-
-            val values = ContentValues()
-            values.put("mid", modelId)
-            values.put("flds", front + "\u001f" + back.replace("\n", "<br>"))
-            values.put("tags", "wordbox")
-            val noteUri = ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
-                ?: return Res(null, "AnkiDroid không tạo được thẻ")
-
-            val cardValues = ContentValues()
-            cardValues.put("deck_id", deckId)
-            ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cardValues, null, null)
-            return Res(true, null)
-        } catch (e: Exception) {
-            return Res(null, "${e.javaClass.simpleName}: ${e.message}")
-        }
-    }
-
-    // AnkiDroid trả về một dòng, cột đầu là JSON: {"id": "tên"} hoặc {"id": {"name": "tên"}}
-      private fun readMap(ctx: Context, url: String): List<Pair<Long, String>> {
-        val text = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        } ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
-
-        val t = text.trim()
-        if (!t.startsWith("{")) {
-            throw IllegalStateException("định dạng lạ: " + t.take(120))
-        }
-
-        val out = mutableListOf<Pair<Long, String>>()
-        val obj = JSONObject(t)
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val id = k.toLongOrNull() ?: continue
-            val v = obj.opt(k)
-            val name = if (v is JSONObject) v.optString("name", k) else (v?.toString() ?: k)
-            out.add(Pair(id, name))
-        }
-        return out
-    }
-}
-    object Speaker {
-    private var tts: TextToSpeech? = null
-    private var ready = false
-    private var pending: String? = null
-
-    fun say(ctx: Context, text: String) {
-        if (text.isEmpty()) return
-        if (tts == null) {
-            tts = TextToSpeech(ctx.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    tts?.language = Locale.US
-                    ready = true
-                    pending?.let { tts?.speak(it, TextToSpeech.QUEUE_FLUSH, null, "w") }
-                    pending = null
-                } else {
-                    Toast.makeText(ctx, "Máy chưa có bộ đọc tiếng Anh", Toast.LENGTH_LONG).show()
+            if (c.moveToFirst()) {
+                val t = (c.getString(0) ?: "").trim()
+                if (t.startsWith("{")) {
+                    val obj = JSONObject(t)
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val id = k.toLongOrNull() ?: continue
+                        val v = obj.opt(k)
+                        val name = if (v is JSONObject) v.optString("name", k) else (v?.toString() ?: k)
+                        out.add(Pair(id, name))
+                    }
+                    return out
                 }
             }
-        }
-        if (ready) {
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "w")
-        } else {
-            pending = text
+            throw IllegalStateException("cột: " + c.columnNames.joinToString() + " | dữ liệu đầu: " +
+                (if (c.count > 0) "có" else "rỗng"))
         }
     }
 }
