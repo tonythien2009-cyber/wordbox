@@ -7,6 +7,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.RemoteInput
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -22,7 +24,9 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RemoteViews
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -32,6 +36,40 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+
+// ==================== Hàm dùng chung ====================
+
+// Mở hộp nhập từ, rồi mở màn hình kết quả
+fun openLookupDialog(act: Activity) {
+    val input = EditText(act)
+    input.hint = "Nhập từ (Anh hoặc Việt)"
+    AlertDialog.Builder(act)
+        .setTitle("Tra từ khác")
+        .setView(input)
+        .setPositiveButton("Tra") { _, _ ->
+            val q = input.text.toString().trim()
+            if (q.isNotEmpty()) runLookupAndOpen(act, q)
+        }
+        .setNegativeButton("Hủy", null)
+        .show()
+}
+
+fun runLookupAndOpen(act: Activity, q: String) {
+    Thread {
+        val res = Smart.lookup(act.applicationContext, q)
+        val e = res.entry
+        act.runOnUiThread {
+            if (e == null) {
+                Toast.makeText(act, "Không tra được. ${res.error}", Toast.LENGTH_LONG).show()
+            } else {
+                val i = Intent(act, ResultActivity::class.java)
+                    .putExtra("word", e.matched)
+                    .putExtra("body", e.fullText())
+                act.startActivity(i)
+            }
+        }
+    }.start()
+}
 
 // ==================== Màn hình chính ====================
 
@@ -45,7 +83,8 @@ class MainActivity : Activity() {
         root.setPadding(48, 48, 48, 48)
 
         val info = TextView(this)
-        info.text = "WordBox: bấm 'Hiện ô tra từ', gõ từ (Anh hoặc Việt), rồi chạm vào thông báo để xem đầy đủ."
+        info.text = "WordBox: bấm 'Hiện ô tra từ', gõ từ (Anh hoặc Việt), rồi chạm vào thông báo để xem đầy đủ. " +
+            "Cũng có thể thêm widget 'Tra từ' vào màn hình chính."
         info.textSize = 17f
         root.addView(info)
 
@@ -53,6 +92,11 @@ class MainActivity : Activity() {
         b1.text = "Hiện ô tra từ"
         b1.setOnClickListener { WordReceiver.showPrompt(this) }
         root.addView(b1)
+
+        val b3 = Button(this)
+        b3.text = "Tra từ khác"
+        b3.setOnClickListener { openLookupDialog(this) }
+        root.addView(b3)
 
         val b2 = Button(this)
         b2.text = "Kiểm tra AnkiDroid"
@@ -130,6 +174,11 @@ class ResultActivity : Activity() {
             startActivity(i)
         }
         row.addView(add, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val other = Button(this)
+        other.text = "Tra từ khác"
+        other.setOnClickListener { openLookupDialog(this) }
+        row.addView(other, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val close = Button(this)
         close.text = "Đóng"
@@ -292,6 +341,7 @@ class WordReceiver : BroadcastReceiver() {
         const val CHANNEL = "lookup"
         const val ACTION_LOOKUP = "com.example.wordbox.LOOKUP"
         const val ACTION_SPEAK = "com.example.wordbox.SPEAK"
+        const val ACTION_SHOW = "com.example.wordbox.SHOW"
         const val KEY_TEXT = "word"
         const val NOTIF_ID = 1
         private const val REQ_SPEAK = 5
@@ -387,6 +437,7 @@ class WordReceiver : BroadcastReceiver() {
         when (intent.action) {
             ACTION_LOOKUP -> handleLookup(ctx, intent)
             ACTION_SPEAK -> Speaker.say(ctx, intent.getStringExtra("word").orEmpty())
+            ACTION_SHOW -> showPrompt(ctx)
         }
     }
 
@@ -431,6 +482,24 @@ class WordReceiver : BroadcastReceiver() {
                 pending.finish()
             }
         }.start()
+    }
+}
+
+// ==================== Widget trên màn hình chính ====================
+
+class LookupWidget : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) {
+            val views = RemoteViews(context.packageName, R.layout.widget_layout)
+            val intent = Intent(context, WordReceiver::class.java)
+                .setAction(WordReceiver.ACTION_SHOW)
+            val pi = PendingIntent.getBroadcast(
+                context, 7, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_root, pi)
+            appWidgetManager.updateAppWidget(id, views)
+        }
     }
 }
 
@@ -582,7 +651,7 @@ object Dictionary {
 
     private fun translate(text: String): String = mt(text, "en%7Cvi")
 
-    // Gọi MyMemory. langpair ví dụ "en%7Cvi" hoặc "vi%7Cen". Lỗi thì trả chuỗi rỗng.
+    // Gọi MyMemory. Lỗi thì trả chuỗi rỗng.
     fun mt(text: String, langpair: String): String {
         return try {
             val raw = get(
@@ -704,6 +773,10 @@ object Smart {
 
     private fun norm(s: String): String = s.replace(Regex("\\s+"), " ").trim().lowercase()
 
+    // Bỏ mã HTML (như <b>, <br>) và khoảng trắng thừa
+    fun clean(s: String): String =
+        s.replace(Regex("<[^>]*>"), "").replace("&nbsp;", " ").replace(Regex("\\s+"), " ").trim()
+
     // Trả về từ tiếng Anh (mặt trước) của thẻ trong deck "Anh" có cụm nghĩa tiếng Việt khớp.
     fun findEnglish(ctx: Context, viQuery: String): String? {
         return try {
@@ -719,7 +792,7 @@ object Smart {
                     if (idI >= 0 && fI >= 0) {
                         while (c.moveToNext()) {
                             val parts = (c.getString(fI) ?: "").split("\u001f")
-                            val front = parts.getOrElse(0) { "" }.trim()
+                            val front = clean(parts.getOrElse(0) { "" })
                             val back = parts.getOrElse(1) { "" }
                             if (front.isNotEmpty() && matches(back, q)) {
                                 hits.add(Pair(c.getLong(idI), front))
