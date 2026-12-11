@@ -549,23 +549,25 @@ object AnkiHelper {
     }
 
     // AnkiDroid trả về một dòng, cột đầu là JSON: {"id": "tên"} hoặc {"id": {"name": "tên"}}
-    private fun readMap(ctx: Context, url: String): List<Pair<Long, String>> {
-        val cursor = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)
-            ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
-        var raw: String? = null
-        cursor.use { c ->
-            if (c.moveToFirst()) raw = c.getString(0)
-        }
-        val text = raw ?: throw IllegalStateException("dữ liệu rỗng")
+      private fun readMap(ctx: Context, url: String): List<Pair<Long, String>> {
+        val text = ctx.contentResolver.query(Uri.parse(url), null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: throw IllegalStateException("AnkiDroid không trả dữ liệu")
 
-        val obj = JSONObject(text)
+        val t = text.trim()
+        if (!t.startsWith("{")) {
+            throw IllegalStateException("định dạng lạ: " + t.take(120))
+        }
+
         val out = mutableListOf<Pair<Long, String>>()
+        val obj = JSONObject(t)
         val keys = obj.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            val v = obj.get(k)
-            val name = if (v is JSONObject) v.optString("name") else v.toString()
-            out.add(Pair(k.toLong(), name))
+            val id = k.toLongOrNull() ?: continue
+            val v = obj.opt(k)
+            val name = if (v is JSONObject) v.optString("name", k) else (v?.toString() ?: k)
+            out.add(Pair(id, name))
         }
         return out
     }
