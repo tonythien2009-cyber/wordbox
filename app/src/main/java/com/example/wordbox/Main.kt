@@ -859,39 +859,36 @@ object AnkiHelper {
         }
     }
 
-        fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
+            fun addNote(ctx: Context, deckId: Long, front: String, back: String): Res<Boolean> {
         return try {
             val models = readRows(ctx, "$BASE/models/")
-            val modelId = (models.firstOrNull { it.second.equals("anh", ignoreCase = true) }
-                ?: models.firstOrNull { it.second == "Basic" })?.first
-            if (modelId == null) {
-                return Res(null, "Không thấy loại thẻ anh hoặc Basic trong AnkiDroid")
-            }
-
-            // Thử số trường từ 2 đến 6: trường đầu là từ, trường thứ hai là nghĩa, còn lại để trống
-            val meaning = back.replace("\n", "<br>")
-            var noteUri: Uri? = null
-            for (n in 2..6) {
-                val fields = mutableListOf(front, meaning)
-                while (fields.size < n) fields.add("")
-                val values = ContentValues()
-                values.put("mid", modelId)
-                values.put("flds", fields.joinToString("\u001f"))
-                values.put("tags", "wordbox")
-                noteUri = ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
-                if (noteUri != null) break
-            }
-            if (noteUri == null) {
-                Res(null, "AnkiDroid không tạo được thẻ. Loại thẻ có thể có nhiều trường hơn 6 hoặc cấu trúc khác")
+            val model = models.firstOrNull { it.second.equals("anh", ignoreCase = true) }
+                ?: models.firstOrNull { it.second == "Basic" }
+            if (model == null) {
+                Res(null, "Không thấy loại thẻ anh hoặc Basic. Có: " + models.joinToString { it.second })
             } else {
-                val cv = ContentValues()
-                cv.put("deck_id", deckId)
-                ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cv, null, null)
-                Res(true, null)
+                val values = ContentValues()
+                values.put("mid", model.first)
+                values.put("flds", front + "\u001f" + back.replace("\n", "<br>"))
+                values.put("tags", "wordbox")
+                val noteUri = try {
+                    ctx.contentResolver.insert(Uri.parse("$BASE/notes"), values)
+                } catch (e: Exception) {
+                    throw IllegalStateException("insert lỗi (mid=${model.first}): ${e.javaClass.simpleName} ${e.message}")
+                }
+                if (noteUri == null) {
+                    Res(null, "AnkiDroid từ chối thẻ (loại '${model.second}', mid=${model.first}, 2 trường)")
+                } else {
+                    val cv = ContentValues()
+                    cv.put("deck_id", deckId)
+                    ctx.contentResolver.update(Uri.withAppendedPath(noteUri, "cards"), cv, null, null)
+                    Res(true, null)
+                }
             }
         } catch (e: Exception) {
             Res(null, "${e.javaClass.simpleName}: ${e.message}")
         }
+    }
     }
 
     private fun readRows(ctx: Context, url: String): List<Pair<Long, String>> {
